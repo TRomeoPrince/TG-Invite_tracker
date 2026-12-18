@@ -68,6 +68,10 @@ def _find_one(app, table: str, where: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def _row_values_changed(existing: dict, data: dict, fields: tuple[str, ...]) -> bool:
+    return any(existing.get(field) != data.get(field) for field in fields)
+
+
 def _upsert_user(app, user: dict | None) -> None:
     if not user:
         return
@@ -81,8 +85,9 @@ def _upsert_user(app, user: dict | None) -> None:
         "LastName": user.get("last_name") or "",
     }
     if existing:
-        data["ROWID"] = existing["ROWID"]
-        table.update_row(data)
+        if _row_values_changed(existing, data, ("Username", "FirstName", "LastName")):
+            data["ROWID"] = existing["ROWID"]
+            table.update_row(data)
     else:
         table.insert_row(data)
 
@@ -99,8 +104,9 @@ def _upsert_chat(app, chat: dict | None) -> None:
         "ChatType": chat.get("type") or "",
     }
     if existing:
-        data["ROWID"] = existing["ROWID"]
-        table.update_row(data)
+        if _row_values_changed(existing, data, ("Title", "ChatType")):
+            data["ROWID"] = existing["ROWID"]
+            table.update_row(data)
     else:
         table.insert_row(data)
 
@@ -132,8 +138,9 @@ def _save_link(app, chat_id: int | str, owner_id: int | str, invite_link: str) -
         "Revoked": False,
     }
     if existing:
-        data["ROWID"] = existing["ROWID"]
-        table.update_row(data)
+        if _row_values_changed(existing, data, ("InviteLink", "Revoked")):
+            data["ROWID"] = existing["ROWID"]
+            table.update_row(data)
     else:
         table.insert_row(data)
 
@@ -156,13 +163,16 @@ def _record_referral(
     table = app.datastore().table(REFERRALS)
     existing = _find_referral(app, chat_id, invitee_id)
     if existing:
-        table.update_row(
-            {
-                "ROWID": existing["ROWID"],
-                "Active": True,
-                "JoinCount": int(existing.get("JoinCount") or 1) + 1,
-            }
-        )
+        # Telegram can redeliver updates. Only a genuine inactive -> active
+        # transition should write to Data Store or increment the join count.
+        if not bool(existing.get("Active")):
+            table.update_row(
+                {
+                    "ROWID": existing["ROWID"],
+                    "Active": True,
+                    "JoinCount": int(existing.get("JoinCount") or 1) + 1,
+                }
+            )
         return False
 
     table.insert_row(
@@ -180,7 +190,7 @@ def _record_referral(
 
 def _mark_left(app, chat_id: int | str, invitee_id: int | str) -> None:
     row = _find_referral(app, chat_id, invitee_id)
-    if row:
+    if row and bool(row.get("Active")):
         app.datastore().table(REFERRALS).update_row(
             {"ROWID": row["ROWID"], "Active": False}
         )
@@ -212,15 +222,19 @@ def _save_welcome_settings(
 ) -> dict:
     table = app.datastore().table(SETTINGS)
     existing = _find_one(app, SETTINGS, f"ChatID = '{_escape(chat_id)}'")
-    current = _get_welcome_settings(app, chat_id)
+    current = {
+        "Enabled": bool(existing.get("Enabled")) if existing else True,
+        "Message": (existing.get("Message") or DEFAULT_WELCOME) if existing else DEFAULT_WELCOME,
+    }
     data = {
         "ChatID": str(chat_id),
         "Enabled": current["Enabled"] if enabled is None else enabled,
         "Message": current["Message"] if message is None else message,
     }
     if existing:
-        data["ROWID"] = existing["ROWID"]
-        table.update_row(data)
+        if _row_values_changed(existing, data, ("Enabled", "Message")):
+            data["ROWID"] = existing["ROWID"]
+            table.update_row(data)
     else:
         table.insert_row(data)
     return data
@@ -259,7 +273,12 @@ def _save_contest(
 ) -> dict:
     table = app.datastore().table(CONTESTS)
     existing = _find_one(app, CONTESTS, f"ChatID = '{_escape(chat_id)}'")
-    current = _get_contest(app, chat_id)
+    current = {
+        "Active": bool(existing.get("Active")) if existing else False,
+        "Name": (existing.get("Name") or DEFAULT_CONTEST_NAME) if existing else DEFAULT_CONTEST_NAME,
+        "Prize": (existing.get("Prize") or "") if existing else "",
+        "Generation": int(existing.get("Generation") or 0) if existing else 0,
+    }
     generation = current["Generation"] + 1 if start_new else current["Generation"]
     data = {
         "ChatID": str(chat_id),
@@ -269,8 +288,9 @@ def _save_contest(
         "Generation": generation,
     }
     if existing:
-        data["ROWID"] = existing["ROWID"]
-        table.update_row(data)
+        if _row_values_changed(existing, data, ("Active", "Name", "Prize", "Generation")):
+            data["ROWID"] = existing["ROWID"]
+            table.update_row(data)
     else:
         table.insert_row(data)
     return data
@@ -289,7 +309,8 @@ def _contest_record_referral(app, chat_id, invitee_id, inviter_id) -> None:
     )
     table = app.datastore().table(CONTEST_REFS)
     if existing:
-        table.update_row({"ROWID": existing["ROWID"], "Active": True})
+        if not bool(existing.get("Active")):
+            table.update_row({"ROWID": existing["ROWID"], "Active": True})
         return
     table.insert_row(
         {
@@ -313,7 +334,7 @@ def _contest_mark_left(app, chat_id, invitee_id) -> None:
         f"ChatID = '{_escape(chat_id)}' AND Generation = {generation} "
         f"AND InviteeID = '{_escape(invitee_id)}'",
     )
-    if row:
+    if row and bool(row.get("Active")):
         app.datastore().table(CONTEST_REFS).update_row(
             {"ROWID": row["ROWID"], "Active": False}
         )
